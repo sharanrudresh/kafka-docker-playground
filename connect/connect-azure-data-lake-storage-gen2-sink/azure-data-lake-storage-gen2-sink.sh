@@ -38,7 +38,7 @@ log "Creating resource $AZURE_RESOURCE_GROUP in $AZURE_REGION"
 az group create \
     --name $AZURE_RESOURCE_GROUP \
     --location $AZURE_REGION \
-    --tags "owner_email=$AZ_USER" "cflt_managed_id=$AZ_USER" "cflt_managed_by=user"
+    --tags owner_email=$AZ_USER cflt_managed_by=user cflt_managed_id="$USER"
 
 function cleanup_cloud_resources {
     set +e
@@ -50,46 +50,55 @@ trap cleanup_cloud_resources EXIT
 
 AZURE_RESOURCE_GROUP_ID=$(az group show --name $AZURE_RESOURCE_GROUP | jq -r '.id')
 
-set +e
-log "Registering active directory App $AZURE_AD_APP_NAME, it might fail if already exist"
-AZURE_DATALAKE_CLIENT_ID=$(az ad app create --display-name "$AZURE_AD_APP_NAME" --is-fallback-public-client false --sign-in-audience AzureADandPersonalMicrosoftAccount --query appId -o tsv)
-if [ $? != 0 ]
+if [ -z "$GITHUB_RUN_NUMBER" ]
 then
-    log "Failed to create Azure AD App. Attempting to delete existing app and recreate."
-    EXISTING_APP_ID=$(az ad app list --display-name "$AZURE_AD_APP_NAME" --query "[0].appId" -o tsv)
-    if [ ! -z "$EXISTING_APP_ID" ]
+    # not running with CI
+    set +e
+    log "Registering active directory App $AZURE_AD_APP_NAME, it might fail if already exist"
+    AZURE_DATALAKE_CLIENT_ID=$(az ad app create --display-name "$AZURE_AD_APP_NAME" --is-fallback-public-client false --sign-in-audience AzureADandPersonalMicrosoftAccount --query appId -o tsv)
+    if [ $? != 0 ]
     then
-        az ad app delete --id "$EXISTING_APP_ID"
-        AZURE_DATALAKE_CLIENT_ID=$(az ad app create --display-name "$AZURE_AD_APP_NAME" --is-fallback-public-client false --sign-in-audience AzureADandPersonalMicrosoftAccount --query appId -o tsv)
+        log "Failed to create Azure AD App. Attempting to delete existing app and recreate."
+        EXISTING_APP_ID=$(az ad app list --display-name "$AZURE_AD_APP_NAME" --query "[0].appId" -o tsv)
+        if [ ! -z "$EXISTING_APP_ID" ]
+        then
+            log "✅ Using pre-configured App ID: $AZURE_DATALAKE_CLIENT_ID"
+        fi
     fi
-fi
-AZURE_DATALAKE_CLIENT_PASSWORD=$(az ad app credential reset --id $AZURE_DATALAKE_CLIENT_ID | jq -r '.password')
-set -e
+    AZURE_DATALAKE_CLIENT_PASSWORD=$(az ad app credential reset --id $AZURE_DATALAKE_CLIENT_ID | jq -r '.password')
+    set -e
 
-if [ "$AZURE_DATALAKE_CLIENT_PASSWORD" == "" ]
-then
-  logerror "password could not be retrieved"
-  if [ -z "$GITHUB_RUN_NUMBER" ]
-  then
-    az ad app credential reset --id $AZURE_DATALAKE_CLIENT_ID
-  fi
-  exit 1
-fi
-
-log "Getting Service Principal associated to the App $AZURE_DATALAKE_CLIENT_ID"
-set +e
-SERVICE_PRINCIPAL_ID=$(az ad sp show --id $AZURE_DATALAKE_CLIENT_ID | jq -r '.id')
-if [ $? != 0 ] || [ "$SERVICE_PRINCIPAL_ID" == "" ]
-then
-  log "Service Principal does not appear to exist...Creating Service Principal associated to the App $AZURE_DATALAKE_CLIENT_ID" 
-  SERVICE_PRINCIPAL_ID=$(az ad sp create --id $AZURE_DATALAKE_CLIENT_ID | jq -r '.id')
-  if [ $? != 0 ]
-  then
-    logerror "❌ Could not get or create Service Principal associated to the App $AZURE_DATALAKE_CLIENT_ID"
+    if [ "$AZURE_DATALAKE_CLIENT_PASSWORD" == "" ]
+    then
+    logerror "password could not be retrieved"
+    if [ -z "$GITHUB_RUN_NUMBER" ]
+    then
+        az ad app credential reset --id $AZURE_DATALAKE_CLIENT_ID
+    fi
     exit 1
-  fi
+    fi
+
+    log "Getting Service Principal associated to the App $AZURE_DATALAKE_CLIENT_ID"
+    set +e
+    SERVICE_PRINCIPAL_ID=$(az ad sp show --id $AZURE_DATALAKE_CLIENT_ID | jq -r '.id')
+    if [ $? != 0 ] || [ "$SERVICE_PRINCIPAL_ID" == "" ]
+    then
+    log "Service Principal does not appear to exist...Creating Service Principal associated to the App $AZURE_DATALAKE_CLIENT_ID" 
+    SERVICE_PRINCIPAL_ID=$(az ad sp create --id $AZURE_DATALAKE_CLIENT_ID | jq -r '.id')
+    if [ $? != 0 ]
+    then
+        logerror "❌ Could not get or create Service Principal associated to the App $AZURE_DATALAKE_CLIENT_ID"
+        exit 1
+    fi
+    fi
+    set -e
+
+    log "Assigning Storage Blob Data Owner role to Service Principal $SERVICE_PRINCIPAL_ID"
+    az role assignment create --assignee $SERVICE_PRINCIPAL_ID --role "Storage Blob Data Owner" --scope $AZURE_RESOURCE_GROUP_ID
+
+    # Ensure the role assignment has been applied
+    sleep 30
 fi
-set -e
 
 tenantId=$(az account list --query "[?isDefault].tenantId" | jq -r '.[0]')
 AZURE_DATALAKE_TOKEN_ENDPOINT="https://login.microsoftonline.com/$tenantId/oauth2/token"
@@ -101,15 +110,10 @@ az storage account create \
     --location $AZURE_REGION \
     --sku Standard_LRS \
     --kind StorageV2 \
+    --hns true \
     --tags cflt_managed_by=user cflt_managed_id="$USER"
 
 sleep 20
-
-log "Assigning Storage Blob Data Owner role to Service Principal $SERVICE_PRINCIPAL_ID"
-az role assignment create --assignee $SERVICE_PRINCIPAL_ID --role "Storage Blob Data Owner" --scope $AZURE_RESOURCE_GROUP_ID
-
-# Ensure the role assignment has been applied
-sleep 30
 
 # generate data file for externalizing secrets
 sed -e "s|:AZURE_DATALAKE_CLIENT_ID:|$AZURE_DATALAKE_CLIENT_ID|g" \
@@ -132,38 +136,52 @@ playground connector create-or-update --connector azure-datalake-gen2-sink  << E
     "azure.datalake.gen2.client.key": "\${file:/data:AZURE_DATALAKE_CLIENT_PASSWORD}",
     "azure.datalake.gen2.account.name": "\${file:/data:AZURE_DATALAKE_ACCOUNT_NAME}",
     "azure.datalake.gen2.token.endpoint": "\${file:/data:AZURE_DATALAKE_TOKEN_ENDPOINT}",
-    "format.class": "io.confluent.connect.azure.storage.format.avro.AvroFormat",
+    "format.class": "io.confluent.connect.azure.storage.format.parquet.ParquetFormat",
+    "value.converter.decimal.format": "NUMERIC",
     "confluent.license": "",
     "confluent.topic.bootstrap.servers": "broker:9092",
     "confluent.topic.replication.factor": "1"
 }
 EOF
 
-
-playground topic produce -t datalake_topic --nb-messages 10 --forced-value '{"f1":"value%g"}' << 'EOF'
-{
-  "type": "record",
-  "name": "myrecord",
-  "fields": [
+playground topic produce -t datalake_topic --nb-messages 10 --forced-value '{"f1":"value%g","amount":"\u0001\u00e2\u0040"}' << 'EOF'                                        
+{                                                                                                                                                                                                                                                                                                                                                                       
+"type": "record",                                                                                               
+"name": "myrecord",                                                                                                                                                                                                                                                                                                                                                   
+"fields": [                                                                                                     
+    {"name": "f1", "type": "string"},
     {
-      "name": "f1",
-      "type": "string"
+    "name": "amount",
+    "type": {                                                                                                                                                                                                                                                                                                                                                         
+        "type": "bytes",
+        "logicalType": "decimal",                                                                                                                                                                                                                                                                                                                                       
+        "precision": 10,                                                                                          
+        "scale": 2                  
     }
-  ]
-}
+    }
+]
+}                                                                                                                                                                                                                                                                                                                                                                       
 EOF
+
+# playground topic produce -t datalake_topic --nb-messages 10 --forced-value '{"f1":"value%g"}' << 'EOF'
+# {
+#   "type": "record",
+#   "name": "myrecord",
+#   "fields": [
+#     {
+#       "name": "f1",
+#       "type": "string"
+#     }
+#   ]
+# }
+# EOF
 
 sleep 20
 
 log "Listing ${AZURE_DATALAKE_ACCOUNT_NAME} in Azure Data Lake"
 az storage fs file list --account-name "${AZURE_DATALAKE_ACCOUNT_NAME}" --file-system topics
 
-log "Getting one of the avro files locally and displaying content with avro-tools"
-az storage blob download  --container-name topics --name datalake_topic/partition=0/datalake_topic+0+0000000000.avro --file /tmp/datalake_topic+0+0000000000.avro --account-name "${AZURE_DATALAKE_ACCOUNT_NAME}"
+log "Getting one of the parquet files locally and displaying content with parquet-tools"
+az storage blob download  --container-name topics --name datalake_topic/partition=0/datalake_topic+0+0000000000.snappy.parquet --file /tmp/datalake_topic+0+0000000000.snappy.parquet --account-name "${AZURE_DATALAKE_ACCOUNT_NAME}"
 
-playground  tools read-avro-file --file /tmp/datalake_topic+0+0000000000.avro
-
-# keep AD app
-# log "Deleting active directory app"
-# az ad app delete --id $AZURE_DATALAKE_CLIENT_ID
-
+playground  tools read-parquet-file --file /tmp/datalake_topic+0+0000000000.snappy.parquet
